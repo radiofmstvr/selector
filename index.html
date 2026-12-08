@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="sk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRS Selector</title>
+<style>
+  :root {
+    --bg: #f6f6f4;
+    --panel: #ffffff;
+    --text: #1d1d1b;
+    --muted: #6b6b66;
+    --border: #dcdcd6;
+    --accent: #c8102e;
+    --accent-soft: #fbe9ec;
+    --code-bg: #f0f0ec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161615;
+      --panel: #1f1f1d;
+      --text: #ececea;
+      --muted: #9a9a94;
+      --border: #34342f;
+      --accent: #ff4d63;
+      --accent-soft: #3a1d22;
+      --code-bg: #262624;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 960px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  #drop {
+    display: block;
+    border: 2px dashed var(--border);
+    border-radius: 12px;
+    background: var(--panel);
+    padding: 36px 16px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  #drop.over, #drop:hover { border-color: var(--accent); background: var(--accent-soft); }
+  #drop strong { display: block; font-size: 16px; margin-bottom: 4px; }
+  #drop span { color: var(--muted); }
+  #file { display: none; }
+  #status { margin: 16px 0 0; color: var(--muted); min-height: 1.5em; }
+  #status.error { color: var(--accent); }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    margin-top: 20px;
+    overflow: hidden;
+  }
+  section header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  section h2 { font-size: 15px; margin: 0; }
+  section h2 small { color: var(--muted); font-weight: normal; margin-left: 6px; }
+  pre {
+    margin: 0; padding: 14px 16px;
+    background: var(--code-bg);
+    font: 13px/1.6 ui-monospace, Consolas, monospace;
+    white-space: pre; overflow-x: auto; tab-size: 4;
+  }
+  button {
+    font: inherit; font-size: 13px;
+    border: 1px solid var(--border); border-radius: 8px;
+    background: var(--panel); color: var(--text);
+    padding: 6px 12px; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  .actions { display: flex; gap: 8px; margin-top: 20px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>PRS Selector</h1>
+  <p class="sub">Vytvorí zoznamy skladieb z PRS Word dokumentu (.docx). Súbor sa spracuje iba v tvojom prehliadači a nikam sa neodosiela.</p>
+
+  <label id="drop" for="file">
+    <strong>Pretiahni sem .docx súbor</strong>
+    <span>alebo klikni a vyber súbor</span>
+  </label>
+  <input type="file" id="file" accept=".docx">
+  <p id="status"></p>
+
+  <div id="results" hidden>
+    <section>
+      <header>
+        <h2>Skladby <small>composer - label</small> <small id="n-count"></small></h2>
+        <button data-copy="out-numbered">Kopírovať</button>
+      </header>
+      <pre id="out-numbered"></pre>
+    </section>
+    <section>
+      <header>
+        <h2>AFTER DARK <small>artist ⇥ title ⇥ composer ⇥ label</small> <small id="ad-count"></small></h2>
+        <button data-copy="out-afterdark">Kopírovať</button>
+      </header>
+      <pre id="out-afterdark"></pre>
+    </section>
+    <div class="actions">
+      <button id="download">Stiahnuť .txt (všetko)</button>
+    </div>
+  </div>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const $ = id => document.getElementById(id);
+let lastName = "vystup";
+
+// priame potomky daneho typu (ignoruje vnorene tabulky)
+const kids = (el, name) => [...el.children].filter(c => c.namespaceURI === W && c.localName === name);
+
+function cellText(cell) {
+  // bunka moze mat viac odstavcov -> spojime ich medzerou
+  return [...cell.getElementsByTagNameNS(W, "p")]
+    .map(p => [...p.getElementsByTagNameNS(W, "t")].map(t => t.textContent).join("").trim())
+    .filter(Boolean)
+    .join(" ");
+}
+
+// "TRACK #" / "Track#" / "TRACK  #" -> "TRACK#"
+const normKey = k => k.replace(/\s+/g, "").toUpperCase();
+
+function readTracks(xmlText) {
+  const doc = new DOMParser().parseFromString(xmlText, "application/xml");
+  const tracks = [];
+  // kazda skladba je samostatna tabulka s riadkami "POLE | HODNOTA"
+  for (const tbl of doc.getElementsByTagNameNS(W, "tbl")) {
+    const track = {};
+    for (const row of kids(tbl, "tr")) {
+      const cells = kids(row, "tc");
+      if (cells.length >= 2) track[normKey(cellText(cells[0]))] = cellText(cells[1]);
+    }
+    if ("TRACK#" in track) tracks.push(track);
+  }
+  return tracks;
+}
+
+function buildOutput(tracks) {
+  const numbered = [], afterDark = [];
+  for (const t of tracks) {
+    const no = (t["TRACK#"] || "").trim().toUpperCase();
+    const f = k => t[k] || "";
+    if (/^\d+$/.test(no)) numbered.push(`${f("COMPOSER")} - ${f("LABEL")}`);
+    else if (no === "AFTER DARK") afterDark.push(["ARTIST", "TITLE", "COMPOSER", "LABEL"].map(f).join("\t"));
+  }
+  return { numbered, afterDark };
+}
+
+async function processBuffer(buf, name) {
+  const zip = await JSZip.loadAsync(buf);
+  const entry = zip.file("word/document.xml");
+  if (!entry) throw new Error("Toto nevyzerá ako Word dokument (.docx).");
+  const { numbered, afterDark } = buildOutput(readTracks(await entry.async("string")));
+
+  lastName = name.replace(/\.docx$/i, "");
+  $("out-numbered").textContent = numbered.join("\n");
+  $("out-afterdark").textContent = afterDark.join("\n");
+  $("n-count").textContent = `(${numbered.length})`;
+  $("ad-count").textContent = `(${afterDark.length})`;
+  $("results").hidden = false;
+  setStatus(`${name}: ${numbered.length} skladieb + ${afterDark.length} AFTER DARK`);
+  return { numbered, afterDark };
+}
+
+function setStatus(msg, isError = false) {
+  $("status").textContent = msg;
+  $("status").classList.toggle("error", isError);
+}
+
+async function handleFile(file) {
+  if (!file) return;
+  try {
+    await processBuffer(await file.arrayBuffer(), file.name);
+  } catch (e) {
+    $("results").hidden = true;
+    setStatus(`Chyba: ${e.message}`, true);
+  }
+}
+
+$("file").addEventListener("change", e => handleFile(e.target.files[0]));
+
+const drop = $("drop");
+["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => handleFile(e.dataTransfer.files[0]));
+// pustenie suboru kdekolvek na stranke (prehliadac ho inak otvori)
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("drop", e => { e.preventDefault(); handleFile(e.dataTransfer.files[0]); });
+
+document.querySelectorAll("[data-copy]").forEach(btn => btn.addEventListener("click", async () => {
+  await navigator.clipboard.writeText($(btn.dataset.copy).textContent);
+  const old = btn.textContent;
+  btn.textContent = "Skopírované ✓";
+  setTimeout(() => btn.textContent = old, 1500);
+}));
+
+$("download").addEventListener("click", () => {
+  const text = $("out-numbered").textContent + "\n\nAFTER DARK\n\n" + $("out-afterdark").textContent + "\n";
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+  a.download = `${lastName}_selector.txt`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+</script>
+</body>
+</html>
